@@ -84,6 +84,7 @@ object Params {
     var MAX_MED_THUMB = 0.22
     var MIN_COMPARED = 5
     var WINDOW_MS = 2500L     // نافذة البحث عن اللقطة المقابلة
+    var CLOSE_MS = 400L       // لقطتان بهذا القرب في الزمن يجب أن تتشابها
     var STATIC_RATIO = 0.985  // أقل نسبة مدة لجمع المقاطع ثابتة الصورة
 }
 
@@ -231,6 +232,10 @@ object Sampling {
 class Matcher(private val fetcher: FrameFetcher?) {
     private class Budget(var left: Int)
 
+    /** أرقام التشخيص لآخر مقارنة */
+    var lastCandidates = 0; private set
+    var lastVerified = 0; private set
+
 
     private fun aspectOk(a: VideoSig, b: VideoSig): Boolean {
         val ra = a.contentAspect; val rb = b.contentAspect
@@ -303,28 +308,33 @@ class Matcher(private val fetcher: FrameFetcher?) {
         if (pInfo.size < 3) return null
 
         // فرضيات الإزاحة (زمن Q = زمن P + الإزاحة) من اللقطات المتطابقة، مجمّعة
-        val votes = ArrayList<Pair<Long, Int>>() // (offset, pIndex)
+        class Vote(val off: Long, val pi: Int, val score: Double)
+        val votes = ArrayList<Vote>()
         pInfo.forEachIndexed { i, fp ->
-            for (fq in q.informative) if (Frames.same(fp, fq)) votes.add((fq.tMs - fp.tMs) to i)
+            for (fq in q.informative) {
+                val h = Frames.ham(fp.phash, fq.phash); val t = Frames.thumbDist(fp, fq)
+                if (Frames.sameDist(h, t)) votes.add(Vote(fq.tMs - fp.tMs, i, h + t * 20))
+            }
         }
         val hyps = ArrayList<Long>()
         if (ratio >= 0.97) { hyps.add(0L); hyps.add(q.durationMs - p.durationMs) }
-        val sorted = votes.sortedBy { it.first }
+        val sorted = votes.sortedBy { it.off }
         val clusters = ArrayList<Pair<Long, Int>>()
         var i = 0
         while (i < sorted.size) {
             var j = i
-            while (j + 1 < sorted.size && sorted[j + 1].first - sorted[i].first <= 2000) j++
+            while (j + 1 < sorted.size && sorted[j + 1].off - sorted[i].off <= 2000) j++
             val members = sorted.subList(i, j + 1)
-            val support = members.map { it.second }.toSet().size
-            val center = members.map { it.first }.sorted()[members.size / 2]
+            val support = members.map { it.pi }.toSet().size
+            // أدق إزاحة: من أقرب زوج لقطات تطابقاً
+            val center = members.minByOrNull { it.score }!!.off
             clusters.add(center to support)
             i = j + 1
         }
         clusters.sortedByDescending { it.second }.take(3).forEach { if (it.second >= 2) hyps.add(it.first) }
 
         var best: MatchResult? = null
-        val budget = Budget(8)
+        val budget = Budget(12)
         val tried = ArrayList<Long>()
         for (o in hyps) {
             if (tried.any { abs(it - o) < 500 }) continue
@@ -349,29 +359,34 @@ class Matcher(private val fetcher: FrameFetcher?) {
             val target = fp.tMs + o
             if (target < -800 || target > q.durationMs + 800) continue
             var bestH = 99; var bestT = 9.0
-            var found = false
+            var nearest = Long.MAX_VALUE
             for (fq in q.frames) {
-                if (abs(fq.tMs - target) > Params.WINDOW_MS) continue
-                found = true
+                val dt = abs(fq.tMs - target)
+                if (dt > Params.WINDOW_MS) continue
+                if (dt < nearest) nearest = dt
                 val h = Frames.ham(fq.phash, fp.phash)
                 val t = Frames.thumbDist(fq, fp)
                 if (h + t * 20 < bestH + bestT * 20) { bestH = h; bestT = t }
             }
-            // لا توجد لقطة قريبة في Q (إطارات مفتاحية متباعدة): نجلب لقطة دقيقة، بعدد محدود
-            if ((!found || !Frames.sameDist(bestH, bestT)) && fetcher != null && budget.left > 0) {
+            var verdict: Boolean? = if (nearest != Long.MAX_VALUE && Frames.sameDist(bestH, bestT)) true else null
+            if (verdict == null && fetcher != null && budget.left > 0) {
+                // لقطة دقيقة من Q في الزمن المقابل تماماً
                 budget.left--
                 val fq = fetcher.frameAt(q, target.coerceIn(0, max(0, q.durationMs - 1)))
                 if (fq != null) {
                     val h = Frames.ham(fq.phash, fp.phash)
                     val t = Frames.thumbDist(fq, fp)
-                    if (!found || h + t * 20 < bestH + bestT * 20) { bestH = h; bestT = t }
-                    found = true
+                    if (nearest == Long.MAX_VALUE || h + t * 20 < bestH + bestT * 20) { bestH = h; bestT = t }
+                    verdict = Frames.sameDist(bestH, bestT)
                 }
             }
-            if (!found) continue
+            // لقطة قريبة جداً في الزمن ومختلفة: دليل على الاختلاف.
+            // لقطة بعيدة بثانيتين في مشهد متحرك لا تُعدّ دليلاً لا هنا ولا هناك.
+            if (verdict == null && nearest <= Params.CLOSE_MS) verdict = false
+            if (verdict == null) continue
             compared++
             hams.add(bestH); thumbs.add(bestT)
-            if (Frames.sameDist(bestH, bestT)) matched++ else misses++
+            if (verdict) matched++ else misses++
             if (misses > allowedMisses) return null
         }
         val need = min(Params.MIN_COMPARED, pInfo.size)
@@ -393,9 +408,12 @@ class Matcher(private val fetcher: FrameFetcher?) {
     fun group(
         videos: List<VideoSig>,
         threads: Int = 1,
+        exact: List<Pair<Int, Int>> = emptyList(),
         onProgress: (Int, Int) -> Unit = { _, _ -> },
     ): List<DupGroup> {
-        val cands = candidates(videos).toList()
+        val exactSet = exact.map { (a, b) -> if (a < b) a to b else b to a }.toHashSet()
+        val cands = candidates(videos).filter { it !in exactSet }
+        lastCandidates = cands.size
         val results = arrayOfNulls<MatchResult>(cands.size)
         val done = java.util.concurrent.atomic.AtomicInteger()
         val next = java.util.concurrent.atomic.AtomicInteger()
@@ -415,6 +433,13 @@ class Matcher(private val fetcher: FrameFetcher?) {
             }
         }
         val edges = HashMap<Int, MutableMap<Int, MatchResult>>()
+        for ((p, q) in exactSet) {
+            val a = videos[p]; val b = videos[q]
+            val r = MatchResult(a, b, 100, 0, lowConfidence = false, partial = false)
+            edges.getOrPut(p) { HashMap() }[q] = r
+            edges.getOrPut(q) { HashMap() }[p] = r
+        }
+        lastVerified = results.count { it != null }
         cands.forEachIndexed { i, (p, q) ->
             val r = results[i] ?: return@forEachIndexed
             edges.getOrPut(p) { HashMap() }[q] = r

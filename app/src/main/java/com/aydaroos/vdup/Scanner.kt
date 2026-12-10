@@ -41,6 +41,17 @@ class Scanner(private val ctx: Context) {
     private val cache = ConcurrentHashMap<Long, Pair<Long, VideoSig>>() // id -> (stamp, sig)
     val cancelled = AtomicBoolean(false)
 
+    /** أرقام تشخيص تظهر بعد الفحص */
+    class Diag {
+        val cached = AtomicInteger(); val fast = AtomicInteger(); val slow = AtomicInteger()
+        val failed = AtomicInteger(); val fewFrames = AtomicInteger()
+        val fastChecked = AtomicInteger(); val fastMismatch = AtomicInteger()
+        @Volatile var fastOff = false
+        @Volatile var firstError: String? = null
+        fun error(t: Throwable) { if (firstError == null) firstError = (t.javaClass.simpleName + ": " + (t.message ?: "")).take(120) }
+    }
+    var diag = Diag()
+
     companion object {
         const val CACHE_VERSION = 5
         const val G = Frames.G
@@ -85,11 +96,12 @@ class Scanner(private val ctx: Context) {
     /** يحسب بصمات كل المقاطع (مع الاستفادة من الحفظ السابق) */
     fun signatures(list: List<MediaItem>, progress: (done: Int, total: Int) -> Unit): List<VideoSig> {
         loadCache()
+        diag = Diag()
         val result = ConcurrentHashMap<Long, VideoSig>()
         val todo = ArrayList<MediaItem>()
         for (m in list) {
             val c = cache[m.id]
-            if (c != null && c.first == stamp(m)) result[m.id] = c.second else todo.add(m)
+            if (c != null && c.first == stamp(m)) { result[m.id] = c.second; diag.cached.incrementAndGet() } else todo.add(m)
         }
         // الأقصر أولاً: ينجز أكثر المقاطع بسرعة
         todo.sortBy { it.durationMs }
@@ -98,7 +110,9 @@ class Scanner(private val ctx: Context) {
         val pool = Executors.newFixedThreadPool(THREADS)
         for (m in todo) pool.execute {
             if (cancelled.get()) return@execute
-            val s = try { compute(m) } catch (t: Throwable) { null }
+            val s = try { compute(m) } catch (t: Throwable) { diag.error(t); null }
+            if (s == null) diag.failed.incrementAndGet()
+            else if (s.informative.size < 3) diag.fewFrames.incrementAndGet()
             if (s != null) {
                 result[m.id] = s
                 cache[m.id] = stamp(m) to s
@@ -138,16 +152,80 @@ class Scanner(private val ctx: Context) {
         val dh = if (rotated) mt.w else mt.h
         val targets = Sampling.targets(mt.dur)
 
-        // الطريقة السريعة: فك الإطارات المفتاحية فقط، ثم البطيئة إن فشلت
-        val grids = try { KeyframeGrabber(m.uri, mt.rot).grab(targets) } catch (t: Throwable) { null }
-            ?.takeIf { it.size >= minOf(3, targets.size) }
-            ?: grabWithRetriever(m.uri, targets, dw, dh)
-        if (grids.isEmpty() || cancelled.get()) return null
+        // الطريقة السريعة (فك الإطارات المفتاحية) مع فحص صحتها بمقارنة لقطة واحدة بالطريقة العامة
+        var grids: List<Pair<Long, DoubleArray>>? = null
+        if (!diag.fastOff) {
+            grids = try { KeyframeGrabber(m.uri, mt.rot).grab(targets) } catch (t: Throwable) { diag.error(t); null }
+            if (grids != null && grids.size < minOf(3, targets.size)) grids = null
+            if (grids != null && !fastLooksRight(m.uri, grids, dw, dh)) grids = null
+        }
+        val got: List<Pair<Long, DoubleArray>> = grids?.also { diag.fast.incrementAndGet() }
+            ?: grabWithRetriever(m.uri, targets, dw, dh).also { if (it.isNotEmpty()) diag.slow.incrementAndGet() }
+        if (got.isEmpty() || cancelled.get()) return null
 
-        val crop = Frames.detectCrop(grids.map { it.second })
+        val crop = Frames.detectCrop(got.map { it.second })
         val aspect = dw.toDouble() / dh
-        val frames = grids.map { (t, g) -> Frames.signature(t, g, aspect, crop) }
+        val frames = got.map { (t, g) -> Frames.signature(t, g, aspect, crop) }
         return VideoSig(m.id, mt.dur, dw, dh, m.size, frames, crop)
+    }
+
+    /** يقارن لقطة من الطريقة السريعة بنفس اللقطة من الطريقة العامة؛ يوقف السريعة إن كثر الخطأ */
+    private fun fastLooksRight(uri: Uri, grids: List<Pair<Long, DoubleArray>>, dw: Int, dh: Int): Boolean {
+        val n = diag.fastChecked.get()
+        // بعد أول 30 مقطعاً سليماً نكتفي بفحص مقطع من كل عشرة
+        if (n >= 30 && diag.fastMismatch.get() == 0 && n % 10 != 0) { diag.fastChecked.incrementAndGet(); return true }
+        val (t, g) = grids[grids.size / 2]
+        val r = MediaMetadataRetriever()
+        try {
+            ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd -> r.setDataSource(pfd.fileDescriptor) } ?: return true
+            val bmp = r.getScaledFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 128, 128) ?: return true
+            val ref = bitmapGrid(bmp, dw, dh); bmp.recycle()
+            val a = Frames.signature(t, g, 1.0); val b = Frames.signature(t, ref, 1.0)
+            val ok = Frames.ham(a.phash, b.phash) <= 14 || Frames.thumbDist(a, b) <= 0.30
+            val checked = diag.fastChecked.incrementAndGet()
+            if (!ok) {
+                val bad = diag.fastMismatch.incrementAndGet()
+                if (checked >= 8 && bad * 3 >= checked) diag.fastOff = true
+            }
+            return ok
+        } catch (t: Throwable) {
+            return true
+        } finally {
+            try { r.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /** النسخ المتطابقة تماماً: نفس الحجم ونفس بصمة أول وآخر ميغابايت */
+    fun exactTwins(list: List<MediaItem>): List<List<Long>> {
+        val out = ArrayList<List<Long>>()
+        for ((size, same) in list.filter { it.size > 0 }.groupBy { it.size }) {
+            if (same.size < 2 || cancelled.get()) continue
+            val byHash = HashMap<String, MutableList<Long>>()
+            for (m in same) {
+                val h = try { headTailHash(m.uri, size) } catch (t: Throwable) { null } ?: continue
+                byHash.getOrPut(h) { ArrayList() }.add(m.id)
+            }
+            byHash.values.filter { it.size >= 2 }.forEach { out.add(it) }
+        }
+        return out
+    }
+
+    private fun headTailHash(uri: Uri, size: Long): String? {
+        val md = java.security.MessageDigest.getInstance("SHA-1")
+        ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            java.io.FileInputStream(pfd.fileDescriptor).channel.use { ch ->
+                val chunk = 1L shl 20
+                fun read(pos: Long, len: Long) {
+                    val buf = java.nio.ByteBuffer.allocate(len.toInt())
+                    var p = pos
+                    while (buf.hasRemaining()) { val n = ch.read(buf, p); if (n <= 0) break; p += n }
+                    buf.flip(); md.update(buf)
+                }
+                read(0, minOf(chunk, size))
+                if (size > chunk) read(maxOf(chunk, size - chunk), minOf(chunk, size - chunk))
+            }
+        } ?: return null
+        return md.digest().joinToString("") { "%02x".format(it) } + ":" + size
     }
 
     /**
@@ -315,7 +393,8 @@ class Scanner(private val ctx: Context) {
                 out.add(t to bitmapGrid(bmp, dw, dh))
                 bmp.recycle()
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            diag.error(t)
         } finally {
             try { r.release() } catch (_: Throwable) {}
             try { ex.release() } catch (_: Throwable) {}

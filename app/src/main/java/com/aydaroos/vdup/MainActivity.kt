@@ -87,6 +87,7 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
         })
         status = TextView(this).apply {
+            setTextIsSelectable(true)
             text = "اضغط «بحث» لفحص مقاطع الفيديو في الهاتف."
             textSize = 15f
             setPadding(0, dp(6), 0, dp(6))
@@ -153,7 +154,14 @@ class MainActivity : Activity() {
         status.text = "جارٍ قراءة قائمة المقاطع…"
 
         bg.execute {
+          try {
             val items = scanner.queryVideos()
+            if (items.isEmpty()) {
+                ui.post { finishScan("لم يجد التطبيق أي مقطع فيديو في الهاتف.\nتأكد من السماح للتطبيق بالوصول إلى مقاطع الفيديو من إعدادات التطبيق.") }
+                return@execute
+            }
+            ui.post { status.text = "البحث عن النسخ المتطابقة تماماً…" }
+            val twins = scanner.exactTwins(items)
             var lastUi = 0L
             var t0 = 0L
             var d0 = -1
@@ -180,16 +188,45 @@ class MainActivity : Activity() {
                 return@execute
             }
             ui.post { status.text = "مقارنة المقاطع والتحقق من التطابق…"; progress.progress = 0 }
+            // مقاطع النسخ المتطابقة التي تعذّر تحليلها تُضاف ببيانات الملف فقط
+            val all = ArrayList(sigs)
+            val index = HashMap<Long, Int>()
+            all.forEachIndexed { i, v -> index[v.id] = i }
+            val exactPairs = ArrayList<Pair<Int, Int>>()
+            for (ids in twins) {
+                val idx = ids.map { id ->
+                    index.getOrPut(id) {
+                        val m = scanner.items[id]!!
+                        all.add(VideoSig(id, m.durationMs, 0, 0, m.size, emptyList())); all.size - 1
+                    }
+                }
+                for (k in 1 until idx.size) exactPairs.add(idx[0] to idx[k])
+            }
             val fetcher = scanner.Fetcher()
+            val matcher = Matcher(fetcher)
             val groups = try {
-                Matcher(fetcher).group(sigs, Scanner.THREADS) { i, n ->
+                matcher.group(all, Scanner.THREADS, exactPairs) { i, n ->
                     if (i % 20 == 0 || i == n) ui.post {
                         progress.progress = if (n == 0) 100 else i * 100 / n
                         status.text = "التحقق من المقاطع المتشابهة: $i من $n"
                     }
                 }
             } finally { fetcher.close() }
-            ui.post { showGroups(groups, items.size) }
+            val d = scanner.diag
+            val diagText = buildString {
+                append("تشخيص: مقاطع ${items.size}، حُللت ${sigs.size}")
+                append(" (محفوظة ${d.cached.get()}، سريعة ${d.fast.get()}، عادية ${d.slow.get()})")
+                append("، تعذّرت قراءتها ${d.failed.get()}، لقطاتها قليلة ${d.fewFrames.get()}")
+                append("، أزواج متشابهة فُحصت ${matcher.lastCandidates}، تأكد تطابقها ${matcher.lastVerified}")
+                append("، نسخ متطابقة تماماً ${twins.sumOf { it.size - 1 }}")
+                if (d.fastOff) append("، الطريقة السريعة أُوقفت لعدم دقتها")
+                d.firstError?.let { append("\nأول خطأ: $it") }
+            }
+            ui.post { showGroups(groups, items.size, diagText) }
+          } catch (t: Throwable) {
+            val msg = (t.javaClass.simpleName + ": " + (t.message ?: "")).take(200)
+            ui.post { finishScan("توقف الفحص بسبب خطأ، أرسل لي هذه الرسالة:\n$msg") }
+          }
         }
     }
 
@@ -205,7 +242,10 @@ class MainActivity : Activity() {
         status.text = msg
     }
 
-    private fun showGroups(groups: List<DupGroup>, total: Int) {
+    private var lastDiag = ""
+
+    private fun showGroups(groups: List<DupGroup>, total: Int, diag: String = lastDiag) {
+        lastDiag = diag
         rows.clear(); checked.clear()
         groups.forEachIndexed { i, g ->
             rows.add(Row.Header(i + 1, g))
@@ -218,8 +258,9 @@ class MainActivity : Activity() {
         adapter.notifyDataSetChanged()
         val dupCount = groups.sumOf { it.others.size }
         finishScan(
-            if (groups.isEmpty()) "فُحص $total مقطعاً، ولم يُعثر على مقاطع مكررة."
-            else "فُحص $total مقطعاً: ${groups.size} مجموعة فيها $dupCount نسخة مكررة.\nحُدِّدت النسخ الأضعف تلقائياً؛ راجعها قبل الحذف، واضغط على الصورة لتشغيل المقطع."
+            (if (groups.isEmpty()) "فُحص $total مقطعاً، ولم يُعثر على مقاطع مكررة."
+            else "فُحص $total مقطعاً: ${groups.size} مجموعة فيها $dupCount نسخة مكررة.\nحُدِّدت النسخ الأضعف تلقائياً؛ راجعها قبل الحذف، واضغط على الصورة لتشغيل المقطع.") +
+                (if (diag.isNotEmpty()) "\n\n$diag" else "")
         )
         updateDeleteButton()
     }
@@ -270,8 +311,9 @@ class MainActivity : Activity() {
         h.id = v.id
         h.title.text = m?.name ?: "مقطع"
         h.info.text = String.format(
-            Locale.US, "%d×%d • %s • %s • %s",
-            v.width, v.height, sizeText(v.sizeBytes), durText(v.durationMs), rateText(v.bitrate)
+            Locale.US, "%s • %s • %s • %s",
+            if (v.width > 0) "${v.width}×${v.height}" else "نسخة مطابقة تماماً",
+            sizeText(v.sizeBytes), durText(v.durationMs), rateText(v.bitrate)
         )
         val match = r.match
         if (match == null) {

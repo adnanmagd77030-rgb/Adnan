@@ -6,11 +6,11 @@ android {
     namespace = "com.aydaroos.vdup"
     compileSdk = 34
     defaultConfig {
-        applicationId = "com.aydaroos.vdup5"
+        applicationId = "com.aydaroos.vdup6"
         minSdk = 29
         targetSdk = 34
-        versionCode = 5
-        versionName = "5.0"
+        versionCode = 6
+        versionName = "6.0"
     }
     buildTypes {
         getByName("release") { isMinifyEnabled = false }
