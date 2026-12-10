@@ -56,7 +56,8 @@ class VideoSig(
     /** عدد المشاهد المختلفة داخل المقطع نفسه (1 = صورة ثابتة تقريباً) */
     val sceneCount: Int = run {
         val scenes = ArrayList<FrameSig>()
-        for (f in informative) if (scenes.none { Frames.similar(it, f, 14, 0.45) }) scenes.add(f)
+        // لقطات شبه متطابقة تماماً = صورة ثابتة؛ اللقطة المستمرة المتحركة لا تُعدّ ثابتة
+        for (f in informative) if (scenes.none { Frames.similar(it, f, 6, 0.15) }) scenes.add(f)
         scenes.size
     }
 }
@@ -86,11 +87,15 @@ object Params {
     var WINDOW_MS = 2500L     // نافذة البحث عن اللقطة المقابلة
     var CLOSE_MS = 400L       // لقطتان بهذا القرب في الزمن يجب أن تتشابها
     var STATIC_RATIO = 0.985  // أقل نسبة مدة لجمع المقاطع ثابتة الصورة
+    var STRONG_HAM = 8        // لقطة واحدة بهذا القرب تكفي لترشيح الزوج للتحقق
+    var STRONG_THUMB = 0.22
+    @JvmField var TRACE = false
+    var BUDGET = 16           // أقصى عدد لقطات دقيقة تُجلب للتحقق من زوج واحد
 }
 
 object Frames {
     const val N = 32
-    const val G = 64
+    const val G = 128
     private val dct: Array<DoubleArray> = Array(8) { u ->
         DoubleArray(N) { x -> cos((2 * x + 1) * u * Math.PI / (2 * N)) }
     }
@@ -98,7 +103,7 @@ object Frames {
     val FULL = intArrayOf(0, G, 0, G)
 
     /**
-     * حدود المحتوى الفعلي للمقطع كله (أعلى، أسفل، يسار، يمين على شبكة 64×64).
+     * حدود المحتوى الفعلي للمقطع كله (أعلى، أسفل، يسار، يمين على شبكة G×G).
      * الشريط يُعدّ حافة فقط إذا كان موحّد اللون وثابتاً في كل اللقطات، كأشرطة واتساب السوداء،
      * فلا تُقص حواف المشهد نفسه إذا كانت داكنة في لقطة واحدة.
      */
@@ -119,16 +124,19 @@ object Frames {
         var top = 0; var bottom = G; var left = 0; var right = G
         repeat(2) {
             val l = left; val r = right; val t = top; val bo = bottom
-            while (top < bottom - 16 && lineFlat({ g, i -> g[top * G + l + i] }, r - l)) top++
-            while (bottom - 1 > top + 16 && lineFlat({ g, i -> g[(bottom - 1) * G + l + i] }, r - l)) bottom--
-            while (left < right - 16 && lineFlat({ g, i -> g[(t + i) * G + left] }, bo - t)) left++
-            while (right - 1 > left + 16 && lineFlat({ g, i -> g[(t + i) * G + right - 1] }, bo - t)) right--
+            val minC = G / 4
+            while (top < bottom - minC && lineFlat({ g, i -> g[top * G + l + i] }, r - l)) top++
+            while (bottom - 1 > top + minC && lineFlat({ g, i -> g[(bottom - 1) * G + l + i] }, r - l)) bottom--
+            while (left < right - minC && lineFlat({ g, i -> g[(t + i) * G + left] }, bo - t)) left++
+            while (right - 1 > left + minC && lineFlat({ g, i -> g[(t + i) * G + right - 1] }, bo - t)) right--
         }
         // السطر الملاصق للشريط يخلط الأسود بالمحتوى، فنتركه
-        if (top > 0 && bottom - top > 18) top++
-        if (bottom < G && bottom - top > 18) bottom--
-        if (left > 0 && right - left > 18) left++
-        if (right < G && right - left > 18) right--
+        val edge = G / 64
+        val minE = G * 18 / 64
+        if (top > 0 && bottom - top > minE) top = minOf(top + edge, bottom - 1)
+        if (bottom < G && bottom - top > minE) bottom = maxOf(bottom - edge, top + 1)
+        if (left > 0 && right - left > minE) left = minOf(left + edge, right - 1)
+        if (right < G && right - left > minE) right = maxOf(right - edge, left + 1)
         return intArrayOf(top, bottom, left, right)
     }
 
@@ -212,7 +220,9 @@ object Frames {
 
 /** أزمنة العيّنة على شبكة زمنية مطلقة، حتى تتقابل لقطات النسخة المقصوصة مع الأصل */
 object Sampling {
-    const val MAX_SAMPLES = 20
+    const val MAX_SAMPLES = 48
+    /** يؤخذ الإطار المفتاحي إن كان بهذا القرب من الهدف، وإلا يُفك الإطار الدقيق */
+    const val SNAP_MS = 400L
     /** مضاعفات ثابتة للخطوة (1، 2، 4، 8… ثوانٍ)، فشبكة المقطع القصير تحتوي شبكة الطويل */
     fun targets(durationMs: Long): List<Long> {
         if (durationMs <= 0) return listOf(0L)
@@ -255,6 +265,7 @@ class Matcher(private val fetcher: FrameFetcher?) {
             }
         }
         val matchesPerFrame = Array(frames.size) { HashSet<Int>() }
+        val strong = HashSet<Long>()
         for (band in 0 until 8) for (list in buckets[band].values) {
             if (list.size < 2) continue
             for (i in list.indices) {
@@ -264,9 +275,14 @@ class Matcher(private val fetcher: FrameFetcher?) {
                     if (va == vb) continue
                     val h = Frames.ham(fa.phash, fb.phash)
                     if (h > Params.LOOSE_HAM) continue
-                    if (h > Params.MAX_HAM && Frames.thumbDist(fa, fb) > Params.TIGHT_THUMB) continue
+                    val td = Frames.thumbDist(fa, fb)
+                    if (!Frames.sameDist(h, td)) continue
                     matchesPerFrame[list[i]].add(vb)
                     matchesPerFrame[list[j]].add(va)
+                    if (h <= Params.STRONG_HAM && td <= Params.STRONG_THUMB) {
+                        val k = if (va < vb) va.toLong() shl 32 or vb.toLong() else vb.toLong() shl 32 or va.toLong()
+                        synchronized(strong) { strong.add(k) }
+                    }
                 }
             }
         }
@@ -281,7 +297,8 @@ class Matcher(private val fetcher: FrameFetcher?) {
         for ((k, c) in counts) {
             val a = (k ushr 32).toInt(); val b = (k and 0xFFFFFFFFL).toInt()
             val few = min(videos[a].informative.size, videos[b].informative.size) <= 6
-            if (c < 2 && !few) continue
+            // لقطة واحدة قوية التطابق تكفي: المقطع القصير المقتطع قد لا يقابله إلا لقطة واحدة من الطويل
+            if (c < 2 && !few && k !in strong) continue
             if (aspectOk(videos[a], videos[b])) out.add(a to b)
         }
         return out
@@ -297,12 +314,13 @@ class Matcher(private val fetcher: FrameFetcher?) {
         val longer = if (x.durationMs >= y.durationMs) x else y
         val shorter = if (longer === x) y else x
         val ratio = shorter.durationMs.toDouble() / longer.durationMs.coerceAtLeast(1)
-        val static = x.sceneCount < 3 || y.sceneCount < 3
+        val static = x.sceneCount < 2 || y.sceneCount < 2
         if (static && ratio < Params.STATIC_RATIO) return null
 
         // P: الأقل لقطات مفيدة (غالباً الأقصر أو ذات الإطارات المفتاحية المتباعدة)
-        val p = if (x.informative.size < y.informative.size ||
-            (x.informative.size == y.informative.size && x.durationMs <= y.durationMs)) x else y
+        // P: الأقصر مدة، فيجب أن يقع كله داخل الأطول
+        val p = if (x.durationMs < y.durationMs ||
+            (x.durationMs == y.durationMs && x.informative.size <= y.informative.size)) x else y
         val q = if (p === x) y else x
         val pInfo = p.informative
         if (pInfo.size < 3) return null
@@ -319,7 +337,7 @@ class Matcher(private val fetcher: FrameFetcher?) {
         val hyps = ArrayList<Long>()
         if (ratio >= 0.97) { hyps.add(0L); hyps.add(q.durationMs - p.durationMs) }
         val sorted = votes.sortedBy { it.off }
-        val clusters = ArrayList<Pair<Long, Int>>()
+        val clusters = ArrayList<Triple<List<Long>, Int, Double>>()
         var i = 0
         while (i < sorted.size) {
             var j = i
@@ -327,19 +345,29 @@ class Matcher(private val fetcher: FrameFetcher?) {
             val members = sorted.subList(i, j + 1)
             val support = members.map { it.pi }.toSet().size
             // أدق إزاحة: من أقرب زوج لقطات تطابقاً
-            val center = members.minByOrNull { it.score }!!.off
-            clusters.add(center to support)
+            val bestVote = members.minByOrNull { it.score }!!
+            if (support >= 2 || bestVote.score <= Params.STRONG_HAM + Params.STRONG_THUMB * 20) {
+                // أفضل الإزاحات داخل المجموعة: الإطارات المفتاحية تجعل كل إزاحة تقريبية بمئات الأجزاء من الثانية
+                val offs = members.sortedBy { it.score }.map { it.off }
+                    .fold(ArrayList<Long>()) { acc, o -> if (acc.none { abs(it - o) < 120 }) acc.add(o); acc }.take(3)
+                clusters.add(Triple(offs, support, bestVote.score))
+            }
             i = j + 1
         }
-        clusters.sortedByDescending { it.second }.take(3).forEach { if (it.second >= 2) hyps.add(it.first) }
+        clusters.sortedWith(compareByDescending<Triple<List<Long>, Int, Double>> { it.second }.thenBy { it.third })
+            .take(3).forEach { hyps.addAll(it.first) }
 
         var best: MatchResult? = null
-        val budget = Budget(12)
+        val total = Budget(Params.BUDGET * 2)
         val tried = ArrayList<Long>()
         for (o in hyps) {
-            if (tried.any { abs(it - o) < 500 }) continue
+            if (tried.any { abs(it - o) < 100 }) continue
             tried.add(o)
+            if (total.left <= 0 && fetcher != null) break
+            val budget = Budget(min(Params.BUDGET, total.left))
             val r = tryOffset(p, q, pInfo, o, static, ratio, longer, shorter, budget)
+            if (Params.TRACE) println("hyp o=$o -> ${r?.similarity}")
+            total.left -= min(Params.BUDGET, total.left) - budget.left
             if (r != null && (best == null || r.similarity > best.similarity)) best = r
         }
         return best
@@ -357,7 +385,12 @@ class Matcher(private val fetcher: FrameFetcher?) {
         val allowedMisses = max(1, (pInfo.size * (1 - Params.MIN_FRAC)).toInt())
         for (fp in pInfo) {
             val target = fp.tMs + o
-            if (target < -800 || target > q.durationMs + 800) continue
+            if (target < -800 || target > q.durationMs + 800) {
+                // لقطة من المقطع الأقصر لا يقابلها شيء في الأطول: ليس مقتطعاً منه
+                misses++
+                if (misses > allowedMisses) return null
+                continue
+            }
             var bestH = 99; var bestT = 9.0
             var nearest = Long.MAX_VALUE
             for (fq in q.frames) {
@@ -369,7 +402,8 @@ class Matcher(private val fetcher: FrameFetcher?) {
                 if (h + t * 20 < bestH + bestT * 20) { bestH = h; bestT = t }
             }
             var verdict: Boolean? = if (nearest != Long.MAX_VALUE && Frames.sameDist(bestH, bestT)) true else null
-            if (verdict == null && fetcher != null && budget.left > 0) {
+            // لا يُحكم بالاختلاف إلا على لقطة في الزمن المقابل تماماً: نجلبها إن لم تكن عندنا
+            if (verdict == null && fetcher != null && budget.left > 0 && nearest > 60) {
                 // لقطة دقيقة من Q في الزمن المقابل تماماً
                 budget.left--
                 val fq = fetcher.frameAt(q, target.coerceIn(0, max(0, q.durationMs - 1)))
@@ -383,6 +417,7 @@ class Matcher(private val fetcher: FrameFetcher?) {
             // لقطة قريبة جداً في الزمن ومختلفة: دليل على الاختلاف.
             // لقطة بعيدة بثانيتين في مشهد متحرك لا تُعدّ دليلاً لا هنا ولا هناك.
             if (verdict == null && nearest <= Params.CLOSE_MS) verdict = false
+            if (Params.TRACE) println("  p=${fp.tMs} target=$target nearest=$nearest h=$bestH t=${"%.2f".format(bestT)} v=$verdict")
             if (verdict == null) continue
             compared++
             hams.add(bestH); thumbs.add(bestT)
@@ -468,6 +503,8 @@ class Matcher(private val fetcher: FrameFetcher?) {
 class DupGroup(val keep: VideoSig, val others: List<Pair<VideoSig, MatchResult>>) {
     fun suggestDelete(v: VideoSig, r: MatchResult): Boolean {
         if (r.lowConfidence) return false
+        if (r.similarity < 90) return false
+        if (r.partial) return false   // المقتطع يُراجع ويُحدد يدوياً
         if (v.durationMs > keep.durationMs * 1.03 + 1000) return false
         return Quality.score(v) <= Quality.score(keep)
     }

@@ -15,6 +15,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
+import android.media.ThumbnailUtils
+import java.io.File
 import android.util.LruCache
 import android.util.Size
 import android.view.Gravity
@@ -43,6 +46,8 @@ class MainActivity : Activity() {
     private lateinit var progress: ProgressBar
     private lateinit var scanBtn: Button
     private lateinit var deleteBtn: Button
+    private lateinit var freshBtn: Button
+    private lateinit var filesBtn: Button
     private lateinit var list: ListView
     private val ui = Handler(Looper.getMainLooper())
     private val bg = Executors.newSingleThreadExecutor()
@@ -102,6 +107,24 @@ class MainActivity : Activity() {
             setOnClickListener { if (scanning) cancelScan() else startScan() }
         }
         root.addView(scanBtn)
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        freshBtn = Button(this).apply {
+            text = "فحص من البداية"
+            setOnClickListener {
+                if (scanning) return@setOnClickListener
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage("سيُعاد تحليل كل المقاطع من جديد. يأخذ هذا وقتاً أطول من الفحص العادي، ولا يحذف أي مقطع.")
+                    .setPositiveButton("ابدأ") { _, _ -> fresh = true; startScan() }
+                    .setNegativeButton("إلغاء", null).show()
+            }
+        }
+        filesBtn = Button(this).apply {
+            text = "السماح بالوصول لكل الملفات"
+            setOnClickListener { askAllFiles() }
+        }
+        row2.addView(freshBtn, LinearLayout.LayoutParams(0, -2, 1f))
+        row2.addView(filesBtn, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(row2)
         list = ListView(this).apply { adapter = this@MainActivity.adapter }
         root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         deleteBtn = Button(this).apply {
@@ -111,7 +134,36 @@ class MainActivity : Activity() {
         }
         root.addView(deleteBtn)
         setContentView(root)
+        updateFilesButton()
     }
+
+    override fun onResume() {
+        super.onResume()
+        if (::filesBtn.isInitialized) updateFilesButton()
+    }
+
+    private fun allFilesGranted() = Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager()
+
+    private fun updateFilesButton() {
+        filesBtn.visibility = if (Build.VERSION.SDK_INT >= 30 && !allFilesGranted()) View.VISIBLE else View.GONE
+    }
+
+    /** إذن «كل الملفات» يكشف المقاطع التي لا تظهر في المعرض (مثل مرسلات واتساب) */
+    private fun askAllFiles() {
+        if (Build.VERSION.SDK_INT < 30) return
+        AlertDialog.Builder(this)
+            .setMessage("بعض المقاطع لا تظهر في معرض الهاتف، مثل ما أرسلته في واتساب. ليجدها التطبيق، فعّل «السماح بإدارة كل الملفات» في الصفحة التالية، ثم ارجع واضغط «فحص من البداية».")
+            .setPositiveButton("فتح الإعدادات") { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+                } catch (t: Throwable) {
+                    try { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) } catch (_: Throwable) {}
+                }
+            }
+            .setNegativeButton("إلغاء", null).show()
+    }
+
+    private var fresh = false
 
     // ---------------- الأذونات ----------------
 
@@ -146,6 +198,8 @@ class MainActivity : Activity() {
         if (!hasPermission()) { askPermission(); return }
         scanning = true
         scanner.cancelled.set(false)
+        val startFresh = fresh
+        fresh = false
         scanBtn.text = "إيقاف"
         deleteBtn.isEnabled = false
         progress.visibility = View.VISIBLE
@@ -155,6 +209,7 @@ class MainActivity : Activity() {
 
         bg.execute {
           try {
+            if (startFresh) scanner.clearCache()
             val items = scanner.queryVideos()
             if (items.isEmpty()) {
                 ui.post { finishScan("لم يجد التطبيق أي مقطع فيديو في الهاتف.\nتأكد من السماح للتطبيق بالوصول إلى مقاطع الفيديو من إعدادات التطبيق.") }
@@ -205,7 +260,7 @@ class MainActivity : Activity() {
             val fetcher = scanner.Fetcher()
             val matcher = Matcher(fetcher)
             val groups = try {
-                matcher.group(all, Scanner.THREADS, exactPairs) { i, n ->
+                matcher.group(all, Scanner.MATCH_THREADS, exactPairs) { i, n ->
                     if (i % 20 == 0 || i == n) ui.post {
                         progress.progress = if (n == 0) 100 else i * 100 / n
                         status.text = "التحقق من المقاطع المتشابهة: $i من $n"
@@ -214,7 +269,9 @@ class MainActivity : Activity() {
             } finally { fetcher.close() }
             val d = scanner.diag
             val diagText = buildString {
-                append("تشخيص: مقاطع ${items.size}، حُللت ${sigs.size}")
+                append("تشخيص: مقاطع ${items.size} (من المعرض ${d.fromLibrary}، من المجلدات ${d.fromFolders}")
+                append(if (d.allFiles) "، الوصول لكل الملفات مفعّل)" else "، الوصول لكل الملفات غير مفعّل)")
+                append("، حُللت ${sigs.size}")
                 append(" (محفوظة ${d.cached.get()}، سريعة ${d.fast.get()}، عادية ${d.slow.get()})")
                 append("، تعذّرت قراءتها ${d.failed.get()}، لقطاتها قليلة ${d.fewFrames.get()}")
                 append("، أزواج متشابهة فُحصت ${matcher.lastCandidates}، تأكد تطابقها ${matcher.lastVerified}")
@@ -239,6 +296,7 @@ class MainActivity : Activity() {
         scanning = false
         scanBtn.text = "بحث عن المكرر"
         progress.visibility = View.GONE
+        updateFilesButton()
         status.text = msg
     }
 
@@ -323,8 +381,11 @@ class MainActivity : Activity() {
             val parts = ArrayList<String>()
             parts.add("تطابق ${match.similarity}%")
             if (match.lowConfidence) parts.add("الصورة شبه ثابتة: تأكد بالاستماع قبل الحذف")
-            if (match.partial && match.b === v) parts.add("جزء مقتطع من المقطع الأطول")
-            if (match.partial && match.a === v) parts.add("هذه النسخة أطول وتحوي مقاطع زائدة")
+            if (match.partial && match.b === v) parts.add(
+                "مقطع مقتطع من مقطع أطول: مدته ${durText(v.durationMs)} من أصل ${durText(match.a.durationMs)}، يبدأ عند ${durText(match.offsetMs)}")
+            if (match.partial && match.a === v) parts.add(
+                "مقطع أطول (${durText(v.durationMs)}) يحوي المقطع القصير (${durText(match.b.durationMs)}) عند ${durText(match.offsetMs)}")
+            if (m != null && !m.inLibrary) parts.add("خارج المعرض")
             if (!r.group.suggestDelete(v, match) && !match.lowConfidence) parts.add("لم تُحدَّد تلقائياً")
             h.note.text = parts.joinToString(" • ")
             h.note.setTextColor(if (match.lowConfidence) Color.rgb(180, 90, 0) else Color.DKGRAY)
@@ -335,7 +396,7 @@ class MainActivity : Activity() {
             if (c) checked.add(v.id) else checked.remove(v.id)
             updateDeleteButton()
         }
-        h.img.setOnClickListener { m?.let { play(it.uri) } }
+        h.img.setOnClickListener { m?.let { play(it) } }
         loadThumb(h, v.id)
         return h.root
     }
@@ -344,9 +405,12 @@ class MainActivity : Activity() {
         val cached = thumbs.get(id)
         if (cached != null) { h.img.setImageBitmap(cached); return }
         h.img.setImageDrawable(null)
-        val uri = scanner.items[id]?.uri ?: return
+        val m = scanner.items[id] ?: return
         thumbPool.execute {
-            val b = try { contentResolver.loadThumbnail(uri, Size(240, 180), null) } catch (t: Throwable) { null }
+            val b = try {
+                if (m.inLibrary) contentResolver.loadThumbnail(m.uri, Size(240, 180), null)
+                else ThumbnailUtils.createVideoThumbnail(File(m.path!!), Size(240, 180), null)
+            } catch (t: Throwable) { null }
             if (b != null) {
                 thumbs.put(id, b)
                 ui.post { if (h.id == id) h.img.setImageBitmap(b) }
@@ -354,7 +418,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun play(uri: Uri) {
+    private fun play(m: MediaItem) {
+        // الملفات خارج المعرض تُفتح عبر موفّر خاص بالتطبيق
+        val uri = if (m.inLibrary) m.uri else FileShareProvider.uriFor(this, m.path!!)
         try {
             startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/*")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
@@ -383,18 +449,36 @@ class MainActivity : Activity() {
                 return
             }
         }
+        val outside = ids.count { scanner.items[it]?.inLibrary == false }
+        val inside = ids.size - outside
+        val msg = buildString {
+            if (inside > 0) append(
+                if (Build.VERSION.SDK_INT >= 30) "$inside مقطع من المعرض ستُنقل إلى سلة المحذوفات في النظام، وسيطلب منك أندرويد التأكيد."
+                else "$inside مقطع من المعرض ستُحذف نهائياً من الهاتف."
+            )
+            if (outside > 0) {
+                if (isNotEmpty()) append("\n\n")
+                append("تنبيه: $outside مقطع خارج المعرض ستُحذف نهائياً ولا تذهب إلى سلة المحذوفات، ولا يمكن استرجاعها.")
+            }
+        }
         AlertDialog.Builder(this)
             .setTitle("حذف ${ids.size} مقطع؟")
-            .setMessage(
-                if (Build.VERSION.SDK_INT >= 30) "ستُنقل المقاطع إلى سلة المحذوفات في النظام، وسيطلب منك أندرويد التأكيد."
-                else "سيُحذف المقطع نهائياً من الهاتف."
-            )
+            .setMessage(msg)
             .setPositiveButton("متابعة") { _, _ -> doDelete(ids) }
             .setNegativeButton("إلغاء", null)
             .show()
     }
 
-    private fun doDelete(ids: List<Long>) {
+    private fun doDelete(all: List<Long>) {
+        // الملفات خارج المعرض: حذف مباشر نهائي (حذّرنا المستخدم قبلها)
+        val outside = all.filter { scanner.items[it]?.inLibrary == false }
+        if (outside.isNotEmpty()) {
+            val gone = outside.filter { id -> try { File(scanner.items[id]!!.path!!).delete() } catch (_: Throwable) { false } }
+            if (gone.size < outside.size) Toast.makeText(this, "تعذّر حذف ${outside.size - gone.size} مقطع", Toast.LENGTH_LONG).show()
+            removeDeleted(gone)
+        }
+        val ids = all.filter { scanner.items[it]?.inLibrary == true }
+        if (ids.isEmpty()) return
         val uris = ids.mapNotNull { scanner.items[it]?.uri }
         pendingDelete = ids
         if (Build.VERSION.SDK_INT >= 30) {

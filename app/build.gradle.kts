@@ -9,8 +9,8 @@ android {
         applicationId = "com.aydaroos.vdup5"
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "6.1"
+        versionCode = 8
+        versionName = "7.0"
     }
     buildTypes {
         getByName("release") { isMinifyEnabled = false }

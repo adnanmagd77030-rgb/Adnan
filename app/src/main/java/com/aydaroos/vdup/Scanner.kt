@@ -32,12 +32,15 @@ class MediaItem(
     val size: Long,
     val dateModified: Long,
     val durationMs: Long,
-)
+    val path: String? = null,      // مسار الملف إن كان خارج مكتبة الوسائط (مجلدات مخفية)
+) {
+    val inLibrary: Boolean get() = id >= 0
+}
 
 class Scanner(private val ctx: Context) {
 
     val items = HashMap<Long, MediaItem>()
-    private val cacheFile = File(ctx.filesDir, "sigcache_v5.bin")
+    private val cacheFile = File(ctx.filesDir, "sigcache_v7.bin")
     private val cache = ConcurrentHashMap<Long, Pair<Long, VideoSig>>() // id -> (stamp, sig)
     val cancelled = AtomicBoolean(false)
 
@@ -45,6 +48,9 @@ class Scanner(private val ctx: Context) {
     class Diag {
         val cached = AtomicInteger(); val fast = AtomicInteger(); val slow = AtomicInteger()
         val failed = AtomicInteger(); val fewFrames = AtomicInteger()
+        @Volatile var fromLibrary = 0
+        @Volatile var fromFolders = 0
+        @Volatile var allFiles = false
         val fastChecked = AtomicInteger(); val fastMismatch = AtomicInteger()
         @Volatile var fastOff = false
         @Volatile var firstError: String? = null
@@ -53,13 +59,20 @@ class Scanner(private val ctx: Context) {
     var diag = Diag()
 
     companion object {
-        const val CACHE_VERSION = 5
+        const val CACHE_VERSION = 7
         const val G = Frames.G
-        val THREADS = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-        private const val VIDEO_TIME_LIMIT_MS = 12_000L
+        private val CORES = Runtime.getRuntime().availableProcessors()
+        /** خيوط فك الفيديو (معالج الفيديو في الهاتف محدود العدد) */
+        val THREADS = CORES.coerceIn(2, 6)
+        /** خيوط المقارنة: كل أنوية المعالج */
+        val MATCH_THREADS = CORES.coerceIn(2, 8)
+        private const val VIDEO_TIME_LIMIT_MS = 20_000L
+        private const val BMP = 192
+        private val VIDEO_EXT = setOf("mp4", "m4v", "3gp", "3g2", "mkv", "webm", "mov", "avi", "ts", "mts", "m2ts", "wmv", "flv", "mpg", "mpeg", "vob")
     }
 
     fun queryVideos(): List<MediaItem> {
+        diag = Diag()
         val out = ArrayList<MediaItem>()
         val proj = arrayOf(
             MediaStore.Video.Media._ID,
@@ -68,6 +81,7 @@ class Scanner(private val ctx: Context) {
             MediaStore.Video.Media.SIZE,
             MediaStore.Video.Media.DATE_MODIFIED,
             MediaStore.Video.Media.DURATION,
+            MediaStore.Video.Media.DATA,
         )
         val base = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         ctx.contentResolver.query(base, proj, null, null, null)?.use { c ->
@@ -82,13 +96,60 @@ class Scanner(private val ctx: Context) {
                         c.getLong(3),
                         c.getLong(4),
                         c.getLong(5),
+                        c.getString(6),
                     )
                 )
             }
         }
+        diag.fromLibrary = out.size
+        // مع إذن «كل الملفات»: نمرّ على المجلدات مباشرة، فنجد ما لا تفهرسه مكتبة الوسائط
+        // (مرسلات واتساب، تيليجرام، المجلدات التي فيها .nomedia)
+        diag.allFiles = android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager()
+        if (diag.allFiles) {
+            val known = HashSet<String>()
+            out.forEach { m -> m.path?.let { known.add(File(it).canonicalPathSafe()) } }
+            var extra = 0
+            val root = android.os.Environment.getExternalStorageDirectory()
+            walk(root, 0) { f ->
+                val cp = f.canonicalPathSafe()
+                if (cp in known) return@walk
+                known.add(cp)
+                val len = f.length()
+                if (len < 30_000) return@walk
+                out.add(MediaItem(fileId(cp), android.net.Uri.fromFile(f), f.name, f.parentFile?.name ?: "", len, f.lastModified() / 1000, 0, cp))
+                extra++
+            }
+            diag.fromFolders = extra
+        }
         items.clear()
         out.forEach { items[it.id] = it }
         return out
+    }
+
+    private fun File.canonicalPathSafe(): String = try { canonicalPath } catch (_: Throwable) { absolutePath }
+
+    /** معرّف ثابت سالب للملفات خارج المكتبة */
+    private fun fileId(path: String): Long {
+        var h = -0x340d631b7bdddcdbL
+        for (ch in path) { h = h xor ch.code.toLong(); h *= 0x100000001b3L }
+        return -((h and Long.MAX_VALUE) or 1L)
+    }
+
+    private fun walk(dir: File, depth: Int, onVideo: (File) -> Unit) {
+        if (depth > 12 || cancelled.get()) return
+        val list = try { dir.listFiles() } catch (_: Throwable) { null } ?: return
+        for (f in list) {
+            if (f.isDirectory) {
+                val n = f.name
+                // Android/data و obb غير متاحة؛ Android/media فيها وسائط واتساب
+                if (depth == 1 && dir.name == "Android" && n != "media") continue
+                if (n == ".thumbnails" || n == ".Trash" || n.startsWith(".trashed")) continue
+                walk(f, depth + 1, onVideo)
+            } else {
+                val ext = f.name.substringAfterLast('.', "").lowercase()
+                if (ext in VIDEO_EXT && !f.name.startsWith(".trashed")) onVideo(f)
+            }
+        }
     }
 
     private fun stamp(m: MediaItem) = m.size * 31 + m.dateModified
@@ -96,7 +157,6 @@ class Scanner(private val ctx: Context) {
     /** يحسب بصمات كل المقاطع (مع الاستفادة من الحفظ السابق) */
     fun signatures(list: List<MediaItem>, progress: (done: Int, total: Int) -> Unit): List<VideoSig> {
         loadCache()
-        diag = Diag()
         val result = ConcurrentHashMap<Long, VideoSig>()
         val todo = ArrayList<MediaItem>()
         for (m in list) {
@@ -178,7 +238,7 @@ class Scanner(private val ctx: Context) {
         val r = MediaMetadataRetriever()
         try {
             ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd -> r.setDataSource(pfd.fileDescriptor) } ?: return true
-            val bmp = r.getScaledFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 128, 128) ?: return true
+            val bmp = r.getScaledFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST, BMP, BMP) ?: return true
             val ref = bitmapGrid(bmp, dw, dh); bmp.recycle()
             val a = Frames.signature(t, g, 1.0); val b = Frames.signature(t, ref, 1.0)
             val ok = Frames.ham(a.phash, b.phash) <= 14 || Frames.thumbDist(a, b) <= 0.30
@@ -260,28 +320,43 @@ class Scanner(private val ctx: Context) {
                 val seen = HashSet<Long>()
                 val info = MediaCodec.BufferInfo()
                 var gotAny = false
+                var inputEnded = false
                 for (target in targets) {
                     if (cancelled.get()) return null
-                    if (System.currentTimeMillis() - start > VIDEO_TIME_LIMIT_MS) break
+                    val elapsed = System.currentTimeMillis() - start
+                    if (elapsed > VIDEO_TIME_LIMIT_MS) break
+                    // الإطار المفتاحي إن كان قريباً من الهدف، وإلا نفك حتى الإطار الدقيق
+                    // (ما لم يكن الإطار المفتاحي السابق بعيداً جداً أو ضاق الوقت)
                     ex.seekTo(target * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    val keyUs = ex.sampleTime
+                    var keyUs = ex.sampleTime
                     if (keyUs < 0) continue
-                    if (!seen.add(keyUs / 1000)) continue   // نفس الإطار المفتاحي لهدف سابق
-                    if (gotAny) c.flush()
+                    var wantUs = keyUs
+                    if (kotlin.math.abs(keyUs / 1000 - target) > Sampling.SNAP_MS && elapsed < VIDEO_TIME_LIMIT_MS / 2) {
+                        val closest = keyUs
+                        ex.seekTo(target * 1000, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        val prev = ex.sampleTime
+                        if (prev >= 0 && target * 1000 - prev <= 3_000_000) {
+                            keyUs = prev; wantUs = target * 1000
+                        } else {
+                            ex.seekTo(closest, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        }
+                    }
+                    if (gotAny || inputEnded) { c.flush(); inputEnded = false }
 
                     var grid: DoubleArray? = null
+                    var gotUs = -1L
                     var fed = 0
                     var inputDone = false
                     val tStart = System.currentTimeMillis()
-                    while (grid == null && System.currentTimeMillis() - tStart < 3000) {
+                    while (grid == null && System.currentTimeMillis() - tStart < 4000) {
                         if (!inputDone) {
                             val ii = c.dequeueInputBuffer(5_000)
                             if (ii >= 0) {
                                 val buf = c.getInputBuffer(ii)!!
                                 val n = ex.readSampleData(buf, 0)
-                                if (n < 0 || fed > 60) {
+                                if (n < 0 || fed > 400) {
                                     c.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    inputDone = true
+                                    inputDone = true; inputEnded = true
                                 } else {
                                     c.queueInputBuffer(ii, 0, n, ex.sampleTime, 0)
                                     ex.advance()
@@ -292,21 +367,25 @@ class Scanner(private val ctx: Context) {
                         val oi = c.dequeueOutputBuffer(info, 5_000)
                         if (oi >= 0) {
                             val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                            if (info.size > 0 && info.presentationTimeUs >= keyUs - 1000) {
+                            val pts = info.presentationTimeUs
+                            // نأخذ أول إطار يبلغ الزمن المطلوب، أو آخر إطار قبل نهاية الملف
+                            if (info.size > 0 && pts >= keyUs - 1000 && (pts >= wantUs - 17_000 || eos)) {
                                 val img = c.getOutputImage(oi) ?: throw IllegalStateException("no image")
                                 try { grid = lumaGrid(img) } finally { img.close() }
+                                gotUs = pts
                             }
                             c.releaseOutputBuffer(oi, false)
-                            if (eos) break
+                            if (eos) { inputEnded = true; break }
                         }
                     }
                     if (grid == null) {
                         if (!gotAny) return null   // المفكك لا يعمل مع هذا الملف
-                        // نعيد تهيئة المفكك بعد نهاية الملف
                         continue
                     }
+                    val tMs = gotUs / 1000
+                    if (!seen.add(tMs / 40)) continue
                     gotAny = true
-                    out.add(keyUs / 1000 to rotate(grid, rotation))
+                    out.add(tMs to rotate(grid, rotation))
                 }
                 return out
             } finally {
@@ -316,7 +395,7 @@ class Scanner(private val ctx: Context) {
             }
         }
 
-        /** شبكة سطوع 64×64 من مستوى Y، بأخذ عينات داخل كل خانة */
+        /** شبكة سطوع 128×128 من مستوى Y، بأخذ عينات داخل كل خانة */
         private fun lumaGrid(img: android.media.Image): DoubleArray {
             val crop = img.cropRect
             val plane = img.planes[0]
@@ -325,14 +404,16 @@ class Scanner(private val ctx: Context) {
             val ps = plane.pixelStride
             val cw = crop.width(); val ch = crop.height()
             val g = DoubleArray(G * G)
-            val sub = 4
+            val sub = 2
+            // فيديو 10 بت (HDR): كل عينة بايتان والقيمة في البايت الأعلى
+            val hi = if (ps >= 2 || img.format == 54 /* YCBCR_P010 */) 1 else 0
             for (gy in 0 until G) for (gx in 0 until G) {
                 var s = 0; var n = 0
                 for (sy in 0 until sub) {
                     val y = crop.top + ((gy * sub + sy) * 2 + 1) * ch / (G * sub * 2)
                     for (sx in 0 until sub) {
                         val x = crop.left + ((gx * sub + sx) * 2 + 1) * cw / (G * sub * 2)
-                        s += buf.get(y * rs + x * ps).toInt() and 0xFF
+                        s += buf.get(y * rs + x * ps + hi).toInt() and 0xFF
                         n++
                     }
                 }
@@ -378,7 +459,7 @@ class Scanner(private val ctx: Context) {
                         targets.map { t ->
                             ex.seekTo(t * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                             val s = ex.sampleTime
-                            if (s < 0) t else s / 1000
+                            if (s < 0 || kotlin.math.abs(s / 1000 - t) > Sampling.SNAP_MS) -t - 1 else s / 1000
                         }
                     }
                 }
@@ -386,10 +467,12 @@ class Scanner(private val ctx: Context) {
             val seen = HashSet<Long>()
             for (i in targets.indices) {
                 if (cancelled.get()) break
-                val t = sync?.get(i) ?: targets[i]
+                // قيمة سالبة = لا إطار مفتاحي قريب، فنأخذ الإطار الدقيق
+                val raw = sync?.get(i) ?: (-targets[i] - 1)
+                val t = if (raw < 0) -raw - 1 else raw
                 if (!seen.add(t / 40)) continue
-                val opt = if (sync != null) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
-                val bmp = r.getScaledFrameAtTime(t * 1000, opt, 128, 128) ?: continue
+                val opt = if (raw >= 0) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
+                val bmp = r.getScaledFrameAtTime(t * 1000, opt, BMP, BMP) ?: continue
                 out.add(t to bitmapGrid(bmp, dw, dh))
                 bmp.recycle()
             }
@@ -402,7 +485,7 @@ class Scanner(private val ctx: Context) {
         return out
     }
 
-    /** شبكة سطوع 64×64 من صورة، مع تصحيح الاتجاه إن لم تكن الصورة مُدارة */
+    /** شبكة سطوع 128×128 من صورة، مع تصحيح الاتجاه إن لم تكن الصورة مُدارة */
     private fun bitmapGrid(bmp: Bitmap, dw: Int, dh: Int): DoubleArray {
         val bw = bmp.width; val bh = bmp.height
         val px = IntArray(bw * bh)
@@ -439,7 +522,7 @@ class Scanner(private val ctx: Context) {
             memo[key]?.let { return if (it === none) null else it as FrameSig }
             val f = try {
                 val r = retriever(video.id)
-                val bmp = r?.getScaledFrameAtTime(tMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 128, 128)
+                val bmp = r?.getScaledFrameAtTime(tMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST, BMP, BMP)
                 if (bmp == null) null else {
                     val g = bitmapGrid(bmp, video.width, video.height)
                     bmp.recycle()
@@ -503,8 +586,14 @@ class Scanner(private val ctx: Context) {
         } catch (_: Throwable) {}
     }
 
+    /** فحص من البداية: ينسى كل البصمات المحفوظة */
+    fun clearCache() {
+        cache.clear()
+        cacheFile.delete()
+    }
+
     private fun loadCache() {
-        File(ctx.filesDir, "sigcache_v4.bin").delete()
+        for (old in listOf("sigcache_v4.bin", "sigcache_v5.bin", "sigcache_v6.bin")) File(ctx.filesDir, old).delete()
         if (cache.isNotEmpty() || !cacheFile.exists()) return
         try {
             DataInputStream(cacheFile.inputStream().buffered()).use { i ->
