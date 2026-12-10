@@ -155,13 +155,23 @@ class MainActivity : Activity() {
         bg.execute {
             val items = scanner.queryVideos()
             var lastUi = 0L
+            var t0 = 0L
+            var d0 = -1
             val sigs = scanner.signatures(items) { done, total ->
                 val now = System.currentTimeMillis()
-                if (now - lastUi > 300 || done == total) {
+                if (d0 < 0) { d0 = done; t0 = now }
+                if (now - lastUi > 400 || done == total) {
                     lastUi = now
+                    val fresh = done - d0
+                    val eta = if (fresh >= 10) ((now - t0) / fresh * (total - done) / 60000).toInt() else -1
+                    val etaText = when {
+                        eta < 0 -> ""
+                        eta < 1 -> "\nالمتبقي أقل من دقيقة"
+                        else -> "\nالمتبقي نحو $eta دقيقة"
+                    }
                     ui.post {
                         progress.progress = if (total == 0) 100 else done * 100 / total
-                        status.text = "تحليل المقاطع: $done من $total\n(الفحص الأول أبطأ، وما يُحلَّل يُحفظ فيكون الفحص التالي سريعاً)"
+                        status.text = "تحليل المقاطع: $done من $total$etaText\n(ما يُحلَّل يُحفظ، فيكون الفحص التالي سريعاً)"
                     }
                 }
             }
@@ -172,8 +182,11 @@ class MainActivity : Activity() {
             ui.post { status.text = "مقارنة المقاطع والتحقق من التطابق…"; progress.progress = 0 }
             val fetcher = scanner.Fetcher()
             val groups = try {
-                Matcher(fetcher).group(sigs) { i, n ->
-                    if (i % 20 == 0) ui.post { progress.progress = if (n == 0) 100 else i * 100 / n }
+                Matcher(fetcher).group(sigs, Scanner.THREADS) { i, n ->
+                    if (i % 20 == 0 || i == n) ui.post {
+                        progress.progress = if (n == 0) 100 else i * 100 / n
+                        status.text = "التحقق من المقاطع المتشابهة: $i من $n"
+                    }
                 }
             } finally { fetcher.close() }
             ui.post { showGroups(groups, items.size) }

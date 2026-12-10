@@ -3,6 +3,8 @@ package com.aydaroos.vdup
 import android.content.ContentUris
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -11,6 +13,7 @@ import android.provider.MediaStore
 import com.aydaroos.vdup.core.FrameFetcher
 import com.aydaroos.vdup.core.FrameSig
 import com.aydaroos.vdup.core.Frames
+import com.aydaroos.vdup.core.Sampling
 import com.aydaroos.vdup.core.VideoSig
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -34,12 +37,15 @@ class MediaItem(
 class Scanner(private val ctx: Context) {
 
     val items = HashMap<Long, MediaItem>()
-    private val cacheFile = File(ctx.filesDir, "sigcache_v4.bin")
+    private val cacheFile = File(ctx.filesDir, "sigcache_v5.bin")
     private val cache = ConcurrentHashMap<Long, Pair<Long, VideoSig>>() // id -> (stamp, sig)
     val cancelled = AtomicBoolean(false)
 
     companion object {
-        const val SAMPLES = 12
+        const val CACHE_VERSION = 5
+        const val G = Frames.G
+        val THREADS = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        private const val VIDEO_TIME_LIMIT_MS = 12_000L
     }
 
     fun queryVideos(): List<MediaItem> {
@@ -85,9 +91,11 @@ class Scanner(private val ctx: Context) {
             val c = cache[m.id]
             if (c != null && c.first == stamp(m)) result[m.id] = c.second else todo.add(m)
         }
+        // الأقصر أولاً: ينجز أكثر المقاطع بسرعة
+        todo.sortBy { it.durationMs }
         val done = AtomicInteger(result.size)
         progress(done.get(), list.size)
-        val pool = Executors.newFixedThreadPool(3)
+        val pool = Executors.newFixedThreadPool(THREADS)
         for (m in todo) pool.execute {
             if (cancelled.get()) return@execute
             val s = try { compute(m) } catch (t: Throwable) { null }
@@ -97,7 +105,7 @@ class Scanner(private val ctx: Context) {
             }
             val d = done.incrementAndGet()
             progress(d, list.size)
-            if (d % 100 == 0) saveCache()
+            if (d % 200 == 0) saveCache()
         }
         pool.shutdown()
         pool.awaitTermination(7, TimeUnit.DAYS)
@@ -105,123 +113,288 @@ class Scanner(private val ctx: Context) {
         return list.mapNotNull { result[it.id] }
     }
 
-    private fun compute(m: MediaItem): VideoSig? {
+    private class Meta(val dur: Long, val w: Int, val h: Int, val rot: Int)
+
+    private fun meta(m: MediaItem): Meta? {
         val r = MediaMetadataRetriever()
         try {
-            ctx.contentResolver.openFileDescriptor(m.uri, "r")?.use { pfd ->
-                r.setDataSource(pfd.fileDescriptor)
-            } ?: return null
-            val dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-                ?: m.durationMs
-            if (dur <= 0) return null
-            var w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            var h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            ctx.contentResolver.openFileDescriptor(m.uri, "r")?.use { pfd -> r.setDataSource(pfd.fileDescriptor) }
+                ?: return null
+            val dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: m.durationMs
+            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-            if (rot == 90 || rot == 270) { val t = w; w = h; h = t }
-
-            // أزمنة الإطارات المفتاحية القريبة من نقاط العيّنة (أسرع بكثير من فك إطار دقيق)
-            val nominal = (0 until SAMPLES).map { ((it + 0.5) / SAMPLES * dur).toLong() }
-            val syncTimes = syncTimesFor(m.uri, nominal)
-            val useSync = syncTimes != null && syncTimes.toSet().size >= SAMPLES * 2 / 3
-            val frames = ArrayList<FrameSig>()
-            val seen = HashSet<Long>()
-            for (i in nominal.indices) {
-                if (cancelled.get()) return null
-                val tMs = if (useSync) syncTimes!![i] else nominal[i]
-                if (!seen.add(tMs / 50)) continue
-                val opt = if (useSync) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
-                val bmp = r.getScaledFrameAtTime(tMs * 1000, opt, 64, 64) ?: continue
-                frames.add(Frames.signature(tMs, toGray32(bmp)))
-                bmp.recycle()
-            }
-            if (frames.isEmpty()) return null
-            return VideoSig(m.id, dur, w, h, m.size, frames)
+            return Meta(dur, w, h, rot)
         } finally {
             try { r.release() } catch (_: Throwable) {}
         }
     }
 
-    private fun syncTimesFor(uri: Uri, nominal: List<Long>): List<Long>? {
-        val ex = MediaExtractor()
-        try {
-            ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                ex.setDataSource(pfd.fileDescriptor)
+    private fun compute(m: MediaItem): VideoSig? {
+        val mt = meta(m) ?: return null
+        if (mt.dur <= 0 || mt.w <= 0 || mt.h <= 0) return null
+        val rotated = mt.rot == 90 || mt.rot == 270
+        val dw = if (rotated) mt.h else mt.w
+        val dh = if (rotated) mt.w else mt.h
+        val targets = Sampling.targets(mt.dur)
+
+        // الطريقة السريعة: فك الإطارات المفتاحية فقط، ثم البطيئة إن فشلت
+        val grids = try { KeyframeGrabber(m.uri, mt.rot).grab(targets) } catch (t: Throwable) { null }
+            ?.takeIf { it.size >= minOf(3, targets.size) }
+            ?: grabWithRetriever(m.uri, targets, dw, dh)
+        if (grids.isEmpty() || cancelled.get()) return null
+
+        val crop = Frames.detectCrop(grids.map { it.second })
+        val aspect = dw.toDouble() / dh
+        val frames = grids.map { (t, g) -> Frames.signature(t, g, aspect, crop) }
+        return VideoSig(m.id, mt.dur, dw, dh, m.size, frames, crop)
+    }
+
+    /**
+     * يقرأ الإطارات المفتاحية القريبة من كل هدف بفك إطار واحد فقط لكل هدف،
+     * ويأخذ السطوع مباشرة من بيانات الفك (أسرع بكثير من الطريقة العامة).
+     */
+    private inner class KeyframeGrabber(private val uri: Uri, private val rotation: Int) {
+        fun grab(targets: List<Long>): List<Pair<Long, DoubleArray>>? {
+            val ex = MediaExtractor()
+            var codec: MediaCodec? = null
+            val start = System.currentTimeMillis()
+            try {
+                ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    ex.setDataSource(pfd.fileDescriptor)
+                } ?: return null
                 var track = -1
+                var fmt: MediaFormat? = null
                 for (i in 0 until ex.trackCount) {
-                    val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
-                    if (mime.startsWith("video/")) { track = i; break }
+                    val f = ex.getTrackFormat(i)
+                    if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("video/")) { track = i; fmt = f; break }
                 }
-                if (track < 0) return null
+                if (track < 0 || fmt == null) return null
                 ex.selectTrack(track)
-                return nominal.map { t ->
-                    ex.seekTo(t * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    val s = ex.sampleTime
-                    if (s < 0) t else s / 1000
+                val mime = fmt.getString(MediaFormat.KEY_MIME)!!
+                fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                val c = MediaCodec.createDecoderByType(mime)
+                codec = c
+                c.configure(fmt, null, null, 0)
+                c.start()
+
+                val out = ArrayList<Pair<Long, DoubleArray>>()
+                val seen = HashSet<Long>()
+                val info = MediaCodec.BufferInfo()
+                var gotAny = false
+                for (target in targets) {
+                    if (cancelled.get()) return null
+                    if (System.currentTimeMillis() - start > VIDEO_TIME_LIMIT_MS) break
+                    ex.seekTo(target * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    val keyUs = ex.sampleTime
+                    if (keyUs < 0) continue
+                    if (!seen.add(keyUs / 1000)) continue   // نفس الإطار المفتاحي لهدف سابق
+                    if (gotAny) c.flush()
+
+                    var grid: DoubleArray? = null
+                    var fed = 0
+                    var inputDone = false
+                    val tStart = System.currentTimeMillis()
+                    while (grid == null && System.currentTimeMillis() - tStart < 3000) {
+                        if (!inputDone) {
+                            val ii = c.dequeueInputBuffer(5_000)
+                            if (ii >= 0) {
+                                val buf = c.getInputBuffer(ii)!!
+                                val n = ex.readSampleData(buf, 0)
+                                if (n < 0 || fed > 60) {
+                                    c.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inputDone = true
+                                } else {
+                                    c.queueInputBuffer(ii, 0, n, ex.sampleTime, 0)
+                                    ex.advance()
+                                    fed++
+                                }
+                            }
+                        }
+                        val oi = c.dequeueOutputBuffer(info, 5_000)
+                        if (oi >= 0) {
+                            val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                            if (info.size > 0 && info.presentationTimeUs >= keyUs - 1000) {
+                                val img = c.getOutputImage(oi) ?: throw IllegalStateException("no image")
+                                try { grid = lumaGrid(img) } finally { img.close() }
+                            }
+                            c.releaseOutputBuffer(oi, false)
+                            if (eos) break
+                        }
+                    }
+                    if (grid == null) {
+                        if (!gotAny) return null   // المفكك لا يعمل مع هذا الملف
+                        // نعيد تهيئة المفكك بعد نهاية الملف
+                        continue
+                    }
+                    gotAny = true
+                    out.add(keyUs / 1000 to rotate(grid, rotation))
                 }
+                return out
+            } finally {
+                try { codec?.stop() } catch (_: Throwable) {}
+                try { codec?.release() } catch (_: Throwable) {}
+                try { ex.release() } catch (_: Throwable) {}
             }
-            return null
-        } catch (t: Throwable) {
-            return null
-        } finally {
-            try { ex.release() } catch (_: Throwable) {}
+        }
+
+        /** شبكة سطوع 64×64 من مستوى Y، بأخذ عينات داخل كل خانة */
+        private fun lumaGrid(img: android.media.Image): DoubleArray {
+            val crop = img.cropRect
+            val plane = img.planes[0]
+            val buf = plane.buffer
+            val rs = plane.rowStride
+            val ps = plane.pixelStride
+            val cw = crop.width(); val ch = crop.height()
+            val g = DoubleArray(G * G)
+            val sub = 4
+            for (gy in 0 until G) for (gx in 0 until G) {
+                var s = 0; var n = 0
+                for (sy in 0 until sub) {
+                    val y = crop.top + ((gy * sub + sy) * 2 + 1) * ch / (G * sub * 2)
+                    for (sx in 0 until sub) {
+                        val x = crop.left + ((gx * sub + sx) * 2 + 1) * cw / (G * sub * 2)
+                        s += buf.get(y * rs + x * ps).toInt() and 0xFF
+                        n++
+                    }
+                }
+                g[gy * G + gx] = s.toDouble() / n
+            }
+            return g
         }
     }
 
-    /** تصغير اللقطة إلى 32×32 رمادي بمتوسط المساحة */
-    private fun toGray32(bmp: Bitmap): DoubleArray {
-        val bw = bmp.width; val bh = bmp.height
-        val px = IntArray(bw * bh)
-        bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
-        val out = DoubleArray(32 * 32)
-        val cnt = IntArray(32 * 32)
-        for (y in 0 until bh) {
-            val ty = y * 32 / bh
-            for (x in 0 until bw) {
-                val tx = x * 32 / bw
-                val c = px[y * bw + x]
-                val lum = 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
-                out[ty * 32 + tx] += lum
-                cnt[ty * 32 + tx]++
+    /** تدوير الشبكة لتطابق اتجاه العرض */
+    private fun rotate(g: DoubleArray, rot: Int): DoubleArray {
+        if (rot != 90 && rot != 180 && rot != 270) return g
+        val o = DoubleArray(G * G)
+        for (y in 0 until G) for (x in 0 until G) {
+            val v = g[y * G + x]
+            when (rot) {
+                90 -> o[x * G + (G - 1 - y)] = v
+                180 -> o[(G - 1 - y) * G + (G - 1 - x)] = v
+                else -> o[(G - 1 - x) * G + y] = v
             }
         }
-        for (i in out.indices) out[i] = if (cnt[i] > 0) out[i] / cnt[i] else 0.0
+        return o
+    }
+
+    /** الطريقة العامة البطيئة (احتياط) */
+    private fun grabWithRetriever(uri: Uri, targets: List<Long>, dw: Int, dh: Int): List<Pair<Long, DoubleArray>> {
+        val r = MediaMetadataRetriever()
+        val ex = MediaExtractor()
+        val out = ArrayList<Pair<Long, DoubleArray>>()
+        try {
+            ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd -> r.setDataSource(pfd.fileDescriptor) }
+                ?: return out
+            // أزمنة الإطارات المفتاحية الحقيقية، حتى تُحفظ اللقطة بزمنها الصحيح
+            val sync = try {
+                ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    ex.setDataSource(pfd.fileDescriptor)
+                    var track = -1
+                    for (i in 0 until ex.trackCount) {
+                        if ((ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: "").startsWith("video/")) { track = i; break }
+                    }
+                    if (track < 0) null else {
+                        ex.selectTrack(track)
+                        targets.map { t ->
+                            ex.seekTo(t * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                            val s = ex.sampleTime
+                            if (s < 0) t else s / 1000
+                        }
+                    }
+                }
+            } catch (_: Throwable) { null }
+            val seen = HashSet<Long>()
+            for (i in targets.indices) {
+                if (cancelled.get()) break
+                val t = sync?.get(i) ?: targets[i]
+                if (!seen.add(t / 40)) continue
+                val opt = if (sync != null) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
+                val bmp = r.getScaledFrameAtTime(t * 1000, opt, 128, 128) ?: continue
+                out.add(t to bitmapGrid(bmp, dw, dh))
+                bmp.recycle()
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { r.release() } catch (_: Throwable) {}
+            try { ex.release() } catch (_: Throwable) {}
+        }
         return out
     }
 
-    /** جلب لقطة دقيقة عند التحقق من المرشحين، مع حفظ الأداة مفتوحة لكل مقطع */
+    /** شبكة سطوع 64×64 من صورة، مع تصحيح الاتجاه إن لم تكن الصورة مُدارة */
+    private fun bitmapGrid(bmp: Bitmap, dw: Int, dh: Int): DoubleArray {
+        val bw = bmp.width; val bh = bmp.height
+        val px = IntArray(bw * bh)
+        bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
+        val out = DoubleArray(G * G)
+        val cnt = IntArray(G * G)
+        for (y in 0 until bh) {
+            val ty = y * G / bh
+            for (x in 0 until bw) {
+                val tx = x * G / bw
+                val c = px[y * bw + x]
+                out[ty * G + tx] += 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
+                cnt[ty * G + tx]++
+            }
+        }
+        for (i in out.indices) out[i] = if (cnt[i] > 0) out[i] / cnt[i] else 0.0
+        val wantPortrait = dh > dw * 1.05
+        val isPortrait = bh > bw * 1.05
+        val wantLandscape = dw > dh * 1.05
+        val isLandscape = bw > bh * 1.05
+        return if ((wantPortrait && isLandscape) || (wantLandscape && isPortrait)) rotate(out, 90) else out
+    }
+
+    /** جلب لقطة دقيقة عند التحقق من المرشحين؛ آمن مع عدة خيوط */
     inner class Fetcher : FrameFetcher {
-        private val open = LinkedHashMap<Long, MediaMetadataRetriever>()
-        private val memo = HashMap<String, FrameSig?>()
+        private val all = ArrayList<MediaMetadataRetriever>()
+        private val local = ThreadLocal.withInitial { LinkedHashMap<Long, MediaMetadataRetriever>() }
+        private val memo = ConcurrentHashMap<String, Any>()
+        private val none = Any()
 
         override fun frameAt(video: VideoSig, tMs: Long): FrameSig? {
+            if (cancelled.get()) return null
             val key = "${video.id}:${tMs / 40}"
-            if (memo.containsKey(key)) return memo[key]
+            memo[key]?.let { return if (it === none) null else it as FrameSig }
             val f = try {
                 val r = retriever(video.id)
-                val bmp = r?.getScaledFrameAtTime(tMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 64, 64)
-                if (bmp == null) null else Frames.signature(tMs, toGray32(bmp)).also { bmp.recycle() }
+                val bmp = r?.getScaledFrameAtTime(tMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 128, 128)
+                if (bmp == null) null else {
+                    val g = bitmapGrid(bmp, video.width, video.height)
+                    bmp.recycle()
+                    Frames.signature(tMs, g, video.width.toDouble() / video.height, video.crop)
+                }
             } catch (t: Throwable) { null }
-            memo[key] = f
+            memo[key] = f ?: none
             return f
         }
 
         private fun retriever(id: Long): MediaMetadataRetriever? {
+            val open = local.get()!!
             open[id]?.let { return it }
             val m = items[id] ?: return null
             val r = MediaMetadataRetriever()
             ctx.contentResolver.openFileDescriptor(m.uri, "r")?.use { pfd -> r.setDataSource(pfd.fileDescriptor) }
                 ?: return null
             open[id] = r
-            if (open.size > 6) {
+            synchronized(all) { all.add(r) }
+            if (open.size > 4) {
                 val first = open.keys.first()
-                try { open.remove(first)?.release() } catch (_: Throwable) {}
+                val old = open.remove(first)
+                synchronized(all) { all.remove(old) }
+                try { old?.release() } catch (_: Throwable) {}
             }
             return r
         }
 
         fun close() {
-            open.values.forEach { try { it.release() } catch (_: Throwable) {} }
-            open.clear(); memo.clear()
+            synchronized(all) {
+                all.forEach { try { it.release() } catch (_: Throwable) {} }
+                all.clear()
+            }
+            memo.clear()
         }
     }
 
@@ -232,16 +405,18 @@ class Scanner(private val ctx: Context) {
         try {
             val tmp = File(cacheFile.path + ".tmp")
             DataOutputStream(tmp.outputStream().buffered()).use { o ->
-                o.writeInt(4)
+                o.writeInt(CACHE_VERSION)
                 val snap = cache.entries.toList()
                 o.writeInt(snap.size)
                 for ((id, p) in snap) {
                     val s = p.second
                     o.writeLong(id); o.writeLong(p.first); o.writeLong(s.durationMs)
                     o.writeInt(s.width); o.writeInt(s.height); o.writeLong(s.sizeBytes)
+                    for (k in 0 until 4) o.writeByte(s.crop[k])
                     o.writeInt(s.frames.size)
                     for (f in s.frames) {
-                        o.writeLong(f.tMs); o.writeLong(f.phash); o.writeBoolean(f.informative); o.write(f.thumb)
+                        o.writeLong(f.tMs); o.writeLong(f.phash); o.writeBoolean(f.informative)
+                        o.writeFloat(f.aspect); o.write(f.thumb)
                     }
                 }
             }
@@ -250,22 +425,25 @@ class Scanner(private val ctx: Context) {
     }
 
     private fun loadCache() {
+        File(ctx.filesDir, "sigcache_v4.bin").delete()
         if (cache.isNotEmpty() || !cacheFile.exists()) return
         try {
             DataInputStream(cacheFile.inputStream().buffered()).use { i ->
-                if (i.readInt() != 4) return
+                if (i.readInt() != CACHE_VERSION) return
                 val n = i.readInt()
                 repeat(n) {
                     val id = i.readLong(); val st = i.readLong(); val d = i.readLong()
                     val w = i.readInt(); val h = i.readInt(); val sz = i.readLong()
+                    val crop = IntArray(4) { i.readUnsignedByte() }
                     val fc = i.readInt()
                     val frames = ArrayList<FrameSig>(fc)
                     repeat(fc) {
                         val t = i.readLong(); val ph = i.readLong(); val inf = i.readBoolean()
+                        val asp = i.readFloat()
                         val th = ByteArray(256); i.readFully(th)
-                        frames.add(FrameSig(t, ph, th, inf))
+                        frames.add(FrameSig(t, ph, th, inf, asp))
                     }
-                    cache[id] = st to VideoSig(id, d, w, h, sz, frames)
+                    cache[id] = st to VideoSig(id, d, w, h, sz, frames, crop)
                 }
             }
         } catch (_: Throwable) { cache.clear() }

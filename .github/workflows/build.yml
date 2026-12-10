@@ -20,8 +20,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk KashifVideo4.apk
+          cp app/build/outputs/apk/debug/app-debug.apk KashifVideo5.apk
           gh release delete latest -y --cleanup-tag || true
-          gh release create latest KashifVideo4.apk -t "Latest build" -n "${{ github.sha }}"
+          gh release create latest KashifVideo5.apk -t "Latest build" -n "${{ github.sha }}"
     permissions:
       contents: write
